@@ -296,6 +296,10 @@ SQLAlchemy `get_columns` will exclude them.
   size. A result below the probe count is complete; when the probe fetched
   every document, up to that many groups are accepted. Other ambiguous
   answers raise `DataError` rather than return possibly incomplete groups.
+  Virtual datasets use the LIMIT-wrapped subquery as the probe source, not
+  its underlying physical table. An outer ungrouped aggregate still returns
+  one row. A top-level HAVING validates the unfiltered group listing before
+  accepting the filtered answer, even without ORDER BY or LIMIT.
   This document-count bound assumes single-valued group keys: multi-valued
   keys can hide truncation when the size limit equals the document count.
 
@@ -305,7 +309,11 @@ SQLAlchemy `get_columns` will exclude them.
   over each table adds two SQL requests; `SELECT 1` transfers up to the
   configured size limit (10000 rows on recent defaults), while `COUNT(*)`
   returns one row. Metadata and table probes are cached only on that
-  connection. Superset's NullPool opens a fresh connection for each query,
+  connection. Failed or empty table probes are retried on later statements;
+  failed probes are included in ambiguous-result errors. Positive cached
+  table bounds assume the table has not grown on that connection. Subquery
+  probes are not cached and add two requests per statement when needed, on
+  top of subquery preparation. Superset's NullPool opens a fresh connection for each query,
   so these costs recur for each chart: an unpaged plain SELECT can cost four
   requests including discovery and its explicit-LIMIT retry, and a grouped
   query five including discovery and both probes. A failed legacy-engine

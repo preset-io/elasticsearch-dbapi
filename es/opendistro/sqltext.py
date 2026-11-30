@@ -11,6 +11,7 @@ import re
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 _LITERAL_OR_COMMENT_RE = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.S)
+_QUOTED_IDENTIFIER_RE = re.compile(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`')
 _IDENT = r'(?:"[^"]+"|`[^`]+`|[A-Za-z_][\w@]*)'
 _ALIAS_RE = re.compile(rf"\bAS\s+({_IDENT})", re.IGNORECASE)
 _QUALIFIED_RE = re.compile(rf"{_IDENT}\s*\.\s*({_IDENT})")
@@ -25,7 +26,12 @@ def blank_literals(query: str) -> str:
     return _LITERAL_OR_COMMENT_RE.sub(lambda m: " " * len(m.group(0)), query)
 
 
+def _blank_identifiers(text: str) -> str:
+    return _QUOTED_IDENTIFIER_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def _depths(text: str) -> List[int]:
+    text = _blank_identifiers(text)
     depths, depth = [], 0
     for char in text:
         if char == "(":
@@ -38,6 +44,7 @@ def _depths(text: str) -> List[int]:
 
 def _top_level(text: str, pattern: str, start: int = 0) -> Optional[Tuple[int, int]]:
     """Span of the first match of ``pattern`` at depth 0, from ``start``."""
+    text = _blank_identifiers(text)
     depths = _depths(text)
     compiled = re.compile(pattern, re.IGNORECASE | re.MULTILINE)
     for match in compiled.finditer(text, start):
@@ -289,8 +296,8 @@ def _orders_by_group_keys(
 
 def grouped_order_probe(query: str) -> Optional[str]:
     """
-    Removes HAVING/ORDER BY/LIMIT from a grouped top-N statement. The v2
-    engine applies those operators after an incomplete composite aggregation,
+    Removes HAVING/ORDER BY/LIMIT from a grouped filtered or top-N statement.
+    The v2 engine applies those operators after an incomplete aggregation,
     so a small final result cannot establish that it considered every group.
     The unfiltered group listing exposes the underlying bucket ceiling.
     Statements ordered only by their group keys need no probe unless they
@@ -299,16 +306,19 @@ def grouped_order_probe(query: str) -> Optional[str]:
     text = blank_literals(query)
     group = _top_level(text, r"\bGROUP\s+BY\b")
     order = _top_level(text, r"\bORDER\s+BY\b")
-    if not group or not order or outer_clauses(query).limit is None:
+    if not group:
+        return None
+    having = _top_level(text, r"\bHAVING\b", group[1])
+    if having:
+        return query[: having[0]].rstrip()  # noqa: E203
+    if not order or outer_clauses(query).limit is None:
         return None
     if _orders_by_group_keys(query, text, group, order):
         return None
-    having = _top_level(text, r"\bHAVING\b", group[1])
-    end = having[0] if having else order[0]
-    return query[:end].rstrip()
+    return query[: order[0]].rstrip()  # noqa: E203
 
 
-_TABLE_PART = r'(?:`[^`]+`|"[^"]+"|[\w@*\-]+)'
+_TABLE_PART = r'(?:`[^`]+`|"[^"]+"|\.?[\w@*+\-]+)'
 _TABLE_RE = re.compile(rf"\s*({_TABLE_PART}(?:\s*\.\s*{_TABLE_PART})*)")
 
 
@@ -329,13 +339,33 @@ def first_table(query: str) -> Optional[str]:
 
 def is_ungrouped(query: str) -> bool:
     """
-    Whether ``query`` has no top-level GROUP BY, no SELECT DISTINCT and no
-    subquery: an aggregate over it (``SELECT COUNT(*) FROM t``) always
-    answers exactly one row.
+    Whether ``query`` has no top-level GROUP BY or SELECT DISTINCT. An
+    outer aggregate answers at most one row, even over a subquery.
     """
     text = blank_literals(query)
     return not (
-        has_subquery(query)
-        or _top_level(text, r"\bGROUP\s+BY\b")
+        _top_level(text, r"\bGROUP\s+BY\b")
         or _top_level(text, r"\A\s*SELECT\s+DISTINCT\b")
     )
+
+
+def first_subquery_source(query: str) -> Optional[str]:
+    """The parenthesised source of an outer FROM, with a probe-safe alias.
+
+    Called after subquery limits have been prepared. Do not use an inner
+    physical table: its count need not bound the limited/filtered source.
+    """
+    text = _blank_identifiers(blank_literals(query))
+    from_ = _top_level(text, r"\bFROM\b")
+    if not from_:
+        return None
+    start = from_[1]
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if not _SUBQUERY_RE.match(text, start):
+        return None
+    depths = _depths(text)
+    for end in range(start + 1, len(text)):
+        if text[end] == ")" and depths[end] == depths[start]:
+            return query[start : end + 1] + " AS es_size_limit_source"  # noqa: E203
+    return None

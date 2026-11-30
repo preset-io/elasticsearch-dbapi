@@ -24,6 +24,7 @@ from es.baseapi import (
 )
 from es.const import DEFAULT_SCHEMA
 from es.opendistro.sqltext import (
+    first_subquery_source,
     first_table,
     grouped_order_probe,
     has_subquery,
@@ -1032,43 +1033,48 @@ class Cursor(BaseCursor):
         if aggregation and rows == 1 and is_ungrouped(query):
             return
         unit = "groups" if aggregation else "rows"
-        probe, total = self._size_limit_probe(query)
+        probe, total, probe_error = self._size_limit_probe(query)
         if rows < probe or (aggregation and probe == total and rows <= probe):
             return
+        detail = f" Completeness probe failed: {probe_error}" if probe_error else ""
         raise exceptions.DataError(
             f"The SQL plugin answered this query unpaged with {rows} {unit}, "
             f"and plugins.query.size_limit (the most it returns unpaged) "
             f"cannot be read by this user, so {unit} may be missing. Grant "
             f"the cluster:monitor/state privilege, narrow the query, or add a "
-            f"LIMIT of at most {rows}."
+            f"LIMIT of at most {rows}.{detail}"
         )
 
-    def _size_limit_probe(self, query: str) -> Tuple[int, Optional[int]]:
+    def _size_limit_probe(self, query: str) -> Tuple[int, Optional[int], Optional[str]]:
         """
-        The unpaged row count and uncapped document count for this table.
+        The unpaged row count, source row count and optional probe error.
         ``SELECT 1`` returns ``min(documents, size_limit)`` rows. If COUNT(*)
         is larger, the probe measured the exact size limit; if equal, the
         limit is at least the table size, so up to that many groups fit.
         Multi-valued group keys can still exceed the document count.
-        Cache per table, never borrow a bound from a previously queried table.
+        Cache positive table probes, never borrow another source's bound.
+        Limited subquery sources are probed per statement, not cached.
         """
-        # Probe the same table spelling that is sent to the SQL endpoint.
-        table = first_table(self.sanitize_query(query))
-        if table is None:
-            return 0, None
+        # Probe the same source spelling that is sent to the SQL endpoint.
+        sanitized = self.sanitize_query(query)
+        table = first_table(sanitized)
+        source = table or first_subquery_source(sanitized)
+        if source is None:
+            return 0, None, None
         probes = self._connection_kwargs.setdefault("_size_limit_probes", {})
-        if table in probes:
-            return probes[table]
-        probe, total = 0, None
+        if table is not None and table in probes:
+            return (*probes[table], None)
+        probe, total, probe_error = 0, None, None
         try:
-            answer = self.elastic_query(f"SELECT 1 FROM {table}", paged=False)
+            answer = self.elastic_query(f"SELECT 1 FROM {source}", paged=False)
             probe = len(answer.get("datarows") or [])
         except exceptions.DatabaseError as ex:
-            logger.warning("Could not probe the SQL size limit on %s: %s", table, ex)
+            probe_error = str(ex)
+            logger.warning("Could not probe the SQL size limit on %s: %s", source, ex)
         if probe:
             try:
                 answer = self.elastic_query(
-                    f"SELECT COUNT(*) FROM {table}", paged=False
+                    f"SELECT COUNT(*) FROM {source}", paged=False
                 )
                 counts = answer.get("datarows") or []
                 if (
@@ -1079,9 +1085,16 @@ class Cursor(BaseCursor):
                 ):
                     total = counts[0][0]
             except exceptions.DatabaseError as ex:
-                logger.warning("Could not count the SQL probe table %s: %s", table, ex)
-        probes[table] = probe, total
-        return probe, total
+                probe_error = str(ex)
+                logger.warning(
+                    "Could not count the SQL probe source %s: %s", source, ex
+                )
+        # Never retain failures or empty sources. Subqueries are statement-local.
+        # Positive table bounds assume an unchanged table on this connection;
+        # equality at the size limit can become ambiguous after table growth.
+        if table is not None and probe and probe_error is None:
+            probes[table] = probe, total
+        return probe, total, probe_error
 
     def _cached_size_limit(self) -> Optional[int]:
         """``get_size_limit``, read once per connection."""
