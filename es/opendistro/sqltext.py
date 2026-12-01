@@ -64,6 +64,34 @@ def has_subquery(query: str) -> bool:
     return bool(_SUBQUERY_RE.search(blank_literals(query)))
 
 
+def subqueries(query: str) -> List[str]:
+    """Every parenthesised SELECT, innermost first, including limited ones."""
+    text = _blank_identifiers(blank_literals(query))
+    depths = _depths(text)
+    statements = []
+    for match in reversed(list(_SUBQUERY_RE.finditer(text))):
+        start = match.start()
+        for end in range(match.end(), len(text)):
+            if text[end] == ")" and depths[end] == depths[start]:
+                statements.append(query[start + 1 : end].strip())  # noqa: E203
+                break
+    return statements
+
+
+def has_comma_join(query: str) -> bool:
+    """Whether the outer FROM has multiple comma-separated sources."""
+    text = _blank_identifiers(blank_literals(query))
+    from_ = _top_level(text, r"\bFROM\b")
+    if not from_:
+        return False
+    end = _top_level(
+        text,
+        r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|UNION|INTERSECT|EXCEPT|MINUS)\b",
+        from_[1],
+    )
+    return len(_split_top_level(text, from_[1], end[0] if end else len(text))) > 1
+
+
 def rename_colliding_aliases(query: str) -> Tuple[str, Dict[str, str]]:
     """
     Renames select-list aliases that a table-qualified column elsewhere in the
@@ -241,7 +269,11 @@ def _orders_by_group_keys(
     Anything less certain is ``False``: OFFSET, HAVING, joins, subqueries, and
     expression keys (whose script values the server sorts as strings).
     """
-    if has_subquery(query) or _top_level(text, r"\b(?:HAVING|JOIN)\b"):
+    if (
+        has_subquery(query)
+        or has_comma_join(query)
+        or _top_level(text, r"\b(?:HAVING|JOIN)\b")
+    ):
         return False
     select = _top_level(text, r"\A\s*SELECT\b")
     from_ = _top_level(text, r"\bFROM\b")

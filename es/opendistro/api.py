@@ -27,11 +27,13 @@ from es.opendistro.sqltext import (
     first_subquery_source,
     first_table,
     grouped_order_probe,
+    has_comma_join,
     has_subquery,
     is_ungrouped,
     limit_subqueries,
     outer_clauses,
     rename_colliding_aliases,
+    subqueries,
 )
 from opensearchpy import OpenSearch, RequestsHttpConnection
 from opensearchpy.exceptions import ConnectionError, TransportError
@@ -63,8 +65,11 @@ _AGGREGATION_RE = re.compile(
     r"|TAKE|FIRST|LAST|APPROX\w*)\s*\(",
     re.IGNORECASE,
 )
+_MULTI_SOURCE_RE = re.compile(
+    r"\b(?:JOIN|UNION|INTERSECT|EXCEPT|MINUS|OVER)\b", re.IGNORECASE
+)
 _UNPAGEABLE_RE = re.compile(
-    _AGGREGATION_RE.pattern + r"|\b(?:JOIN|UNION|INTERSECT|EXCEPT|MINUS|OVER)\b",
+    _AGGREGATION_RE.pattern + "|" + _MULTI_SOURCE_RE.pattern,
     re.IGNORECASE,
 )
 # string literals, quoted identifiers and comments
@@ -87,7 +92,7 @@ def is_pageable(query: str) -> bool:
         return False
     if len(re.findall(r"\bSELECT\b", bare, re.IGNORECASE)) != 1:
         return False
-    return not _UNPAGEABLE_RE.search(bare)
+    return not _UNPAGEABLE_RE.search(bare) and not has_comma_join(query)
 
 
 def _is_result_window_error(error: Exception) -> bool:
@@ -605,6 +610,14 @@ class Cursor(BaseCursor):
                     f"Narrow the subquery (e.g. the virtual dataset's SQL) to "
                     f"fewer rows."
                 )
+        # An outer LIMIT, COUNT(*) or complete-source probe cannot establish
+        # that an inner GROUP BY/DISTINCT considered every group. Validate
+        # every inner aggregation before any outer-result shortcut, even
+        # when it already had a LIMIT or is nested in a predicate/subquery.
+        for inner in subqueries(query):
+            if _AGGREGATION_RE.search(_QUOTED_RE.sub(" ", inner)):
+                results = self.elastic_query(inner, paged=False)
+                self._check_unpaged_result(inner, results)
         if self.sql_path == LEGACY_SQL_PATH:
             outer = outer_clauses(query)
             if (
@@ -1036,8 +1049,8 @@ class Cursor(BaseCursor):
             return
         unit = "groups" if aggregation else "rows"
         probe, total, probe_error = self._size_limit_probe(query)
-        source_bounds_rows = aggregation or not _UNPAGEABLE_RE.search(
-            _QUOTED_RE.sub(" ", query)
+        source_bounds_rows = not (
+            _MULTI_SOURCE_RE.search(_QUOTED_RE.sub(" ", query)) or has_comma_join(query)
         )
         if rows < probe or (source_bounds_rows and probe == total and rows <= probe):
             return
@@ -1060,6 +1073,8 @@ class Cursor(BaseCursor):
         Multi-valued group keys can still exceed the document count.
         Cache positive table probes, never borrow another source's bound.
         Limited subquery sources are probed per statement, not cached.
+        Inner aggregations must first pass ``_prepare_subqueries`` validation:
+        counting an already capped group listing cannot prove completeness.
         """
         # Probe the same source spelling that is sent to the SQL endpoint.
         sanitized = self.sanitize_query(query)
