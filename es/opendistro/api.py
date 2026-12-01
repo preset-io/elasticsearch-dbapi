@@ -1026,7 +1026,9 @@ class Cursor(BaseCursor):
         not read. The count is complete if the statement's own LIMIT explains
         it, if it is a single row of an ungrouped aggregate, or if it is
         below the table's unpaged probe count, or the probe fetched the
-        entire table and the answer has no more groups than documents.
+        entire source and the answer has no more groups or plain SELECT
+        rows than source rows. Joins and set operations cannot use that
+        source row bound, since they may multiply rows.
         """
         if limit is not None and rows == limit:
             return
@@ -1034,7 +1036,10 @@ class Cursor(BaseCursor):
             return
         unit = "groups" if aggregation else "rows"
         probe, total, probe_error = self._size_limit_probe(query)
-        if rows < probe or (aggregation and probe == total and rows <= probe):
+        source_bounds_rows = aggregation or not _UNPAGEABLE_RE.search(
+            _QUOTED_RE.sub(" ", query)
+        )
+        if rows < probe or (source_bounds_rows and probe == total and rows <= probe):
             return
         detail = f" Completeness probe failed: {probe_error}" if probe_error else ""
         raise exceptions.DataError(
@@ -1050,7 +1055,8 @@ class Cursor(BaseCursor):
         The unpaged row count, source row count and optional probe error.
         ``SELECT 1`` returns ``min(documents, size_limit)`` rows. If COUNT(*)
         is larger, the probe measured the exact size limit; if equal, the
-        limit is at least the table size, so up to that many groups fit.
+        limit is at least the source size, so up to that many groups or
+        plain SELECT rows fit.
         Multi-valued group keys can still exceed the document count.
         Cache positive table probes, never borrow another source's bound.
         Limited subquery sources are probed per statement, not cached.

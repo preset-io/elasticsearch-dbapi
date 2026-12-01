@@ -13,6 +13,63 @@ import pytest
 
 class TestReviewCompletenessRegressions:
     @pytest.mark.parametrize("v2", [False, True])
+    @pytest.mark.parametrize("inner_limit", ["", " LIMIT 10000"])
+    def test_virtual_dataset_plain_select_is_complete(self, v2, inner_limit):
+        cursor = opendistro_api.connect(v2=v2).cursor()
+        fake = FakeOpenSearchSQL(privileged=False, docs=5)
+        query = f"SELECT w FROM (SELECT w FROM pages{inner_limit}) AS virtual_table"
+        with FakeCluster(cursor, fake, server_version=None) as cluster:
+            assert cursor.execute(query).fetchall() == [(i,) for i in range(1, 6)]
+        probes = [request[2]["query"] for request in cluster.sql_requests()[-2:]]
+        inner = "SELECT w FROM pages" + (inner_limit or "\nLIMIT 10000\n")
+        assert probes == [
+            f"SELECT {projection} FROM ({inner}) AS es_size_limit_source"
+            for projection in ("1", "COUNT(*)")
+        ]
+
+    @pytest.mark.parametrize("v2", [False, True])
+    @pytest.mark.parametrize("inner_limit", ["", " LIMIT 10000"])
+    def test_virtual_dataset_capped_plain_select_is_rejected(self, v2, inner_limit):
+        cursor = opendistro_api.connect(v2=v2).cursor()
+        fake = FakeOpenSearchSQL(privileged=False, docs=25)
+        query = f"SELECT w FROM (SELECT w FROM pages{inner_limit}) AS virtual_table"
+        with FakeCluster(cursor, fake, server_version=None):
+            with pytest.raises(exceptions.DataError, match="10 rows"):
+                cursor.execute(query)
+
+    @pytest.mark.parametrize("v2", [False, True])
+    def test_virtual_dataset_plain_select_needs_successful_count(self, v2):
+        cursor = opendistro_api.connect(v2=v2).cursor()
+        fake = FakeOpenSearchSQL(privileged=False, docs=5)
+
+        def handler(method, path, payload):
+            if payload and "AS es_size_limit_source" in payload["query"]:
+                if payload["query"].startswith("SELECT COUNT(*)"):
+                    return FakeOpenSearchSQL.denied
+            return fake(method, path, payload)
+
+        with FakeCluster(cursor, handler, server_version=None):
+            with pytest.raises(exceptions.DataError, match="5 rows"):
+                cursor.execute("SELECT w FROM (SELECT w FROM pages) AS virtual_table")
+
+    @pytest.mark.parametrize("v2", [False, True])
+    def test_join_cannot_use_complete_first_source_as_row_bound(self, v2):
+        cursor = opendistro_api.connect(v2=v2).cursor()
+        fake = FakeOpenSearchSQL(privileged=False, docs=5)
+
+        def handler(method, path, payload):
+            if payload and "JOIN" in payload["query"]:
+                if "fetch_size" in payload:
+                    return LEGACY_PAGING_FAILURE_HTTP_200
+                # A join may have more rows than its complete first source.
+                return sql_answer(range(5))
+            return fake(method, path, payload)
+
+        with FakeCluster(cursor, handler, server_version=None):
+            with pytest.raises(exceptions.DataError, match="5 rows"):
+                cursor.execute("SELECT p.w FROM pages p CROSS JOIN pages q")
+
+    @pytest.mark.parametrize("v2", [False, True])
     @pytest.mark.parametrize("suffix", ["", " LIMIT 10000"])
     def test_virtual_dataset_group_count_is_complete(self, v2, suffix):
         cursor = opendistro_api.connect(v2=v2).cursor()
